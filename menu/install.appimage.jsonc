@@ -1,0 +1,1 @@
+  "install.appimage": {"icon":"󰏗","label":"AppImage","aliases":["appimage"],"description":"Install a downloaded AppImage","action":"appimage-install-pick"}

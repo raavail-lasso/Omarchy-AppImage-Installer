@@ -1,0 +1,1 @@
+  "remove.appimage": {"icon":"󰏗","label":"AppImage","aliases":["appimage"],"description":"Uninstall an AppImage app","when":"[[ -n $(grep -ls X-AppImage-Installer $HOME/.local/share/applications/*.desktop 2>/dev/null) ]]","action":"appimage-install-unpick"}

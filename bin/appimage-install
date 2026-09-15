@@ -1,0 +1,509 @@
+#!/usr/bin/env bash
+# appimage-install — install and uninstall AppImages as first-class Omarchy apps.
+#
+# Install moves the AppImage into ~/Applications, lifts its icon and desktop
+# metadata out of the bundle, writes a launcher, and symlinks it onto PATH.
+# Electron bundles get Wayland/Ozone flags so they render natively on Hyprland.
+#
+# Remove deletes what we created, reports what the app created behind our back,
+# and offers in the same pass to purge the app's own data and keyring secrets.
+
+set -euo pipefail
+
+APPS_DIR="$HOME/Applications"
+BIN_DIR="$HOME/.local/bin"
+DESKTOP_DIR="$HOME/.local/share/applications"
+ICON_ROOT="$HOME/.local/share/icons/hicolor"
+ICON_DIR="$ICON_ROOT/256x256/apps"   # fallback only; real size is detected per-icon
+MIMEAPPS="$HOME/.config/mimeapps.list"
+
+# Flags handed to Electron/Chromium apps. Override per-run with
+# APPIMAGE_ELECTRON_FLAGS="..." appimage-install foo.AppImage
+ELECTRON_FLAGS="${APPIMAGE_ELECTRON_FLAGS:---enable-features=UseOzonePlatform,WaylandWindowDecorations --ozone-platform=wayland}"
+
+RED=$'\033[31m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; DIM=$'\033[2m'; BOLD=$'\033[1m'; OFF=$'\033[0m'
+
+die()  { echo "${RED}Error:${OFF} $*" >&2; exit 1; }
+info() { echo "${GREEN}==>${OFF} $*"; }
+warn() { echo "${YELLOW}warning:${OFF} $*" >&2; }
+note() { echo "    ${DIM}$*${OFF}"; }
+head2(){ echo; echo "${BOLD}$*${OFF}"; }
+
+usage() {
+  cat <<'EOF'
+appimage-install — install and uninstall AppImages on Omarchy
+
+Usage:
+  appimage-install [options] <file.AppImage>
+  appimage-install --list
+  appimage-install --remove <name> [--purge | --no-purge]
+  appimage-install --prune
+
+Install options:
+  --name NAME        Display name (default: from the AppImage's own metadata)
+  --electron         Force Electron/Wayland flags on
+  --no-electron      Force them off (auto-detected by default)
+  --no-sandbox       Also pass --no-sandbox (only if the app won't start otherwise)
+  --extra-args ARGS  Extra arguments appended to Exec=
+  --categories CATS  Desktop categories, e.g. 'Development;IDE;'
+  --keep             Copy the AppImage instead of moving it
+
+Remove options:
+  --purge            Answer yes to the app-data and keyring prompts
+  --no-purge         Skip them entirely (remove only what we installed)
+  --force            Remove even while the app is running
+
+Other:
+  --list             List AppImages installed by this script
+  --prune            Report orphaned AppImages and dangling launchers
+  -y, --yes          Auto-confirm removal of OUR artifacts (never implies --purge)
+  -h, --help         Show this help
+
+Examples:
+  appimage-install ~/Downloads/Obsidian-1.8.10.AppImage
+  appimage-install --remove obsidian
+  appimage-install --remove obsidian --purge -y
+EOF
+}
+
+slugify() {
+  printf '%s\n' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^[:alnum:]]+/-/g; s/^-+//; s/-+$//'
+}
+
+# Copy an icon into the hicolor theme under the directory matching its real
+# dimensions, so GTK/Qt pick the right size instead of rescaling a mislabeled one.
+install_icon() {
+  local src="$1" slug="$2" ext dim dir
+  ext="${src##*.}"; ext="${ext,,}"
+  if [[ $ext == svg || $ext == svgz ]]; then
+    dir="$ICON_ROOT/scalable/apps"
+  else
+    ext="png"
+    dim="$(file -b "$src" | grep -oE '[0-9]+ x [0-9]+' | head -1 | awk '{print $1}')"
+    case "$dim" in
+      16|22|24|32|48|64|72|96|128|192|256|512) dir="$ICON_ROOT/${dim}x${dim}/apps" ;;
+      *) dir="$ICON_ROOT/256x256/apps" ;;
+    esac
+  fi
+  mkdir -p "$dir"
+  cp -f "$src" "$dir/$slug.$ext"
+  printf '%s\n' "$dir/$slug.$ext"
+}
+
+# --- arg parsing -------------------------------------------------------------
+
+SRC=""; NAME=""; CATEGORIES=""; EXTRA_ARGS=""
+ELECTRON_MODE="auto"; NO_SANDBOX=0; KEEP=0; ASSUME_YES=0; FORCE=0
+PURGE_MODE="ask"   # ask | yes | no
+ACTION="install"; REMOVE_TARGET=""
+
+while (( $# )); do
+  case "$1" in
+    --name)       NAME="${2:-}"; shift 2 ;;
+    --categories) CATEGORIES="${2:-}"; shift 2 ;;
+    --extra-args) EXTRA_ARGS="${2:-}"; shift 2 ;;
+    --electron)    ELECTRON_MODE="on";  shift ;;
+    --no-electron) ELECTRON_MODE="off"; shift ;;
+    --no-sandbox)  NO_SANDBOX=1; shift ;;
+    --keep)        KEEP=1; shift ;;
+    --purge)       PURGE_MODE="yes"; shift ;;
+    --no-purge)    PURGE_MODE="no"; shift ;;
+    --force)       FORCE=1; shift ;;
+    -y|--yes)      ASSUME_YES=1; shift ;;
+    --list)        ACTION="list"; shift ;;
+    --prune)       ACTION="prune"; shift ;;
+    --remove)      ACTION="remove"; REMOVE_TARGET="${2:-}"; shift 2 ;;
+    -h|--help)     usage; exit 0 ;;
+    -*)            die "unknown option: $1 (try --help)" ;;
+    *)             [[ -n $SRC ]] && die "unexpected extra argument: $1"; SRC="$1"; shift ;;
+  esac
+done
+
+confirm() {
+  (( ASSUME_YES )) && return 0
+  local reply
+  read -r -p "$1 [y/N] " reply </dev/tty 2>/dev/null || return 1
+  [[ $reply == [yY]* ]]
+}
+
+# Purge prompts are deliberately NOT covered by -y: --purge is the only way to
+# auto-approve deleting data we did not create.
+confirm_purge() {
+  case "$PURGE_MODE" in
+    yes) return 0 ;;
+    no)  return 1 ;;
+  esac
+  local reply
+  read -r -p "$1 [y/N] " reply </dev/tty 2>/dev/null || return 1
+  [[ $reply == [yY]* ]]
+}
+
+ours() { grep -q '^X-AppImage-Installer=appimage-install$' "$1" 2>/dev/null; }
+dfield() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -1; }
+
+# --- discovery helpers used by remove/prune ---------------------------------
+
+# Desktop entries that point at this AppImage but that we did not write — apps
+# like Electron ones register their own URL-scheme handlers at runtime.
+orphan_desktops() {
+  local target="$1" own="$2" d
+  for d in "$DESKTOP_DIR"/*.desktop; do
+    [[ -f $d ]] || continue
+    [[ $d == "$own" ]] && continue
+    grep -qF -- "$target" "$d" 2>/dev/null && printf '%s\n' "$d"
+  done
+}
+
+# Lines in mimeapps.list that reference a given .desktop basename.
+mimeapps_refs() {
+  local base="$1"
+  [[ -f $MIMEAPPS ]] || return 0
+  grep -nF -- "$base" "$MIMEAPPS" 2>/dev/null || true
+}
+
+# Candidate data directories for an app's internal name. Exact matches under the
+# XDG dirs are high confidence; $HOME dotdirs whose name prefixes the app name
+# are guesses and are labeled as such.
+app_data_dirs() {
+  local app="$1" d base
+  [[ -n $app ]] || return 0
+  for d in "$HOME/.config/$app" "$HOME/.cache/$app" "$HOME/.local/share/$app" \
+           "$HOME/.local/state/$app" "$HOME/.cache/$app-updater" "$HOME/.config/$app-updater"; do
+    [[ -e $d ]] && printf 'exact\t%s\n' "$d"
+  done
+  # ~/.t3 for an app named t3code: dotdir name is a prefix of the app name.
+  for d in "$HOME"/.[a-z0-9]*; do
+    [[ -d $d ]] || continue
+    base="$(basename "$d")"; base="${base#.}"
+    (( ${#base} >= 2 )) || continue
+    [[ $app == "$base"* && $app != "$base" ]] && printf 'guess\t%s\n' "$d"
+  done
+}
+
+keyring_count() {
+  local app="$1"
+  [[ -n $app ]] || { echo 0; return; }
+  command -v secret-tool >/dev/null || { echo 0; return; }
+  # grep -c always prints a count; it just exits 1 when that count is zero, so
+  # swallow the status rather than appending a second "0" to the output.
+  local n
+  n="$(secret-tool search --all application "$app" 2>/dev/null | grep -c '^label = ' || true)"
+  printf '%s\n' "${n:-0}"
+}
+
+running_pids() {
+  local target="$1"
+  pgrep -f -- "$target" 2>/dev/null | grep -vx "$$" || true
+}
+
+refresh_caches() {
+  update-desktop-database "$DESKTOP_DIR" &>/dev/null || true
+  gtk-update-icon-cache "$ICON_ROOT" &>/dev/null || true
+}
+
+# --- list -------------------------------------------------------------------
+
+if [[ $ACTION == list ]]; then
+  shopt -s nullglob
+  found=0
+  for d in "$DESKTOP_DIR"/*.desktop; do
+    ours "$d" || continue
+    found=1
+    printf '%-24s %s\n' "$(basename "$d" .desktop)" "$(dfield "$d" Name)"
+  done
+  (( found )) || echo "No AppImages installed by appimage-install."
+  exit 0
+fi
+
+# --- prune ------------------------------------------------------------------
+
+if [[ $ACTION == prune ]]; then
+  shopt -s nullglob
+  issues=0
+  for d in "$DESKTOP_DIR"/*.desktop; do
+    ours "$d" || continue
+    p="$(dfield "$d" X-AppImage-Path)"
+    if [[ -n $p && ! -e $p ]]; then
+      echo "${YELLOW}dangling launcher${OFF} $(basename "$d") -> missing $p"
+      issues=1
+    fi
+  done
+  declare -A known=()
+  for d in "$DESKTOP_DIR"/*.desktop; do
+    ours "$d" && known["$(dfield "$d" X-AppImage-Path)"]=1
+  done
+  for f in "$APPS_DIR"/*.AppImage; do
+    [[ -e $f ]] || continue
+    [[ -n ${known[$f]:-} ]] || { echo "${YELLOW}orphaned AppImage${OFF} $f (no launcher)"; issues=1; }
+  done
+  for l in "$BIN_DIR"/*; do
+    [[ -L $l && ! -e $l ]] && { echo "${YELLOW}broken symlink${OFF} $l"; issues=1; }
+  done
+  (( issues )) || info "Nothing to prune."
+  exit 0
+fi
+
+# --- remove -----------------------------------------------------------------
+
+if [[ $ACTION == remove ]]; then
+  [[ -n $REMOVE_TARGET ]] || die "--remove needs a name (see --list)"
+  slug="$(slugify "$REMOVE_TARGET")"
+  desktop="$DESKTOP_DIR/$slug.desktop"
+  [[ -f $desktop ]] || die "no installed AppImage named '$slug' (see --list)"
+  ours "$desktop" || die "$desktop was not created by appimage-install; refusing to touch it"
+
+  target="$(dfield "$desktop" X-AppImage-Path)"
+  appname="$(dfield "$desktop" X-AppImage-AppName)"
+  dispname="$(dfield "$desktop" Name)"
+  [[ -n $appname ]] || appname="$(dfield "$desktop" StartupWMClass)"
+
+  # A running AppImage holds its own FUSE mount over the file we are deleting.
+  if [[ -n $target ]]; then
+    pids="$(running_pids "$target")"
+    if [[ -n $pids ]]; then
+      warn "$dispname appears to be running (pid $(tr '\n' ' ' <<<"$pids"))"
+      if (( FORCE )); then
+        warn "--force given; continuing anyway"
+      else
+        die "quit it first, or pass --force"
+      fi
+    fi
+  fi
+
+  # Everything we created.
+  mapfile -t our_icons < <(shopt -s nullglob; printf '%s\n' "$ICON_ROOT"/*/apps/"$slug".*)
+  head2 "Installed by appimage-install — will be removed"
+  note "$desktop"
+  [[ -n $target && -e $target ]] && note "$target  ($(du -sh "$target" 2>/dev/null | cut -f1))"
+  [[ -L $BIN_DIR/$slug ]] && note "$BIN_DIR/$slug"
+  for i in "${our_icons[@]}"; do note "$i"; done
+
+  # Registrations that only exist because of the launcher we are deleting.
+  mapfile -t orphans < <(orphan_desktops "${target:-__none__}" "$desktop")
+  mrefs=()
+  while IFS= read -r line; do [[ -n $line ]] && mrefs+=("$line"); done < <(mimeapps_refs "$slug.desktop")
+  for o in "${orphans[@]}"; do
+    while IFS= read -r line; do [[ -n $line ]] && mrefs+=("$line"); done < <(mimeapps_refs "$(basename "$o")")
+  done
+  if (( ${#orphans[@]} || ${#mrefs[@]} )); then
+    head2 "Orphaned by this removal"
+    for o in "${orphans[@]}"; do note "$o  ${DIM}(written by the app itself)${OFF}"; done
+    for m in "${mrefs[@]}"; do note "mimeapps.list:${m%%:*}  ${m#*:}"; done
+  fi
+
+  # The app's own data — never ours to assume.
+  mapfile -t datadirs < <(app_data_dirs "$appname")
+  kcount="$(keyring_count "$appname")"
+  if (( ${#datadirs[@]} )) || (( kcount > 0 )); then
+    head2 "Created by $dispname itself — purge is optional"
+    for row in "${datadirs[@]}"; do
+      kind="${row%%$'\t'*}"; path="${row#*$'\t'}"
+      sz="$(du -sh "$path" 2>/dev/null | cut -f1)"
+      if [[ $kind == exact ]]; then note "$path  ($sz)"
+      else note "$path  ($sz)  ${YELLOW}possible match — verify${OFF}"; fi
+    done
+    (( kcount > 0 )) && note "$kcount keyring secret(s) with application=$appname"
+  fi
+
+  echo
+  confirm "Remove $dispname and the artifacts listed above?" || { echo "Aborted."; exit 1; }
+
+  rm -f "$desktop" "$BIN_DIR/$slug"
+  for i in "${our_icons[@]}"; do rm -f "$i"; done
+  [[ -n $target && -f $target ]] && rm -f "$target"
+  for o in "${orphans[@]}"; do rm -f "$o"; done
+  # Drop mimeapps.list lines pointing at any launcher we just deleted.
+  if [[ -f $MIMEAPPS ]]; then
+    bases=("$slug.desktop"); for o in "${orphans[@]}"; do bases+=("$(basename "$o")"); done
+    for b in "${bases[@]}"; do
+      esc="$(sed 's/[.[\*^$()+?{}|]/\\&/g' <<<"$b")"
+      sed -i "\|=${esc};\?\$|d; s|${esc};||g" "$MIMEAPPS"
+    done
+  fi
+  info "Removed $dispname"
+
+  # Purge, in the same pass, with its own confirmation.
+  if (( ${#datadirs[@]} )) && [[ $PURGE_MODE != no ]]; then
+    purge_paths=(); for row in "${datadirs[@]}"; do purge_paths+=("${row#*$'\t'}"); done
+    total="$(du -shc "${purge_paths[@]}" 2>/dev/null | tail -1 | cut -f1)"
+    echo
+    if confirm_purge "Also purge $dispname's data (${total} across ${#datadirs[@]} location(s))?"; then
+      for row in "${datadirs[@]}"; do
+        path="${row#*$'\t'}"
+        rm -rf -- "$path" && note "purged $path"
+      done
+      info "Purged application data"
+    else
+      note "kept application data"
+    fi
+  fi
+
+  if (( kcount > 0 )) && [[ $PURGE_MODE != no ]]; then
+    echo
+    if confirm_purge "Also remove $kcount keyring secret(s) for '$appname'?"; then
+      secret-tool clear application "$appname" 2>/dev/null && info "Cleared keyring secrets" \
+        || warn "could not clear keyring secrets"
+    else
+      note "kept keyring secrets"
+    fi
+  fi
+
+  refresh_caches
+  exit 0
+fi
+
+# --- install ---------------------------------------------------------------
+
+[[ -n $SRC ]] || { usage; exit 1; }
+[[ -f $SRC ]] || die "no such file: $SRC"
+SRC="$(readlink -f "$SRC")"
+
+magic="$(dd if="$SRC" bs=1 skip=8 count=3 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+case "$magic" in
+  414902) ;;                                               # type 2
+  414901) warn "this is a type-1 AppImage (very old); continuing anyway" ;;
+  *) confirm "${SRC##*/} doesn't look like an AppImage. Continue?" || exit 1 ;;
+esac
+
+# Most AppImages still dlopen libfuse.so.2, which Arch ships as 'fuse2'.
+if ! pacman -Q fuse2 &>/dev/null; then
+  warn "fuse2 is not installed — most AppImages fail to launch without it."
+  if confirm "Install it now with 'omarchy pkg add fuse2'?"; then
+    omarchy pkg add fuse2 || warn "could not install fuse2 — install it before launching the app"
+  else
+    note "Skipping. Install later with: omarchy pkg add fuse2"
+  fi
+fi
+
+chmod +x "$SRC"
+mkdir -p "$APPS_DIR" "$BIN_DIR" "$DESKTOP_DIR" "$ICON_DIR"
+
+# Peel the AppImage's own .desktop file and icon out of its squashfs.
+# --appimage-extract does not need FUSE, so this works even without fuse2.
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+( cd "$TMP" && "$SRC" --appimage-extract '*.desktop' >/dev/null 2>&1 ) || true
+
+embedded="$(find "$TMP/squashfs-root" -maxdepth 1 -name '*.desktop' 2>/dev/null | head -1 || true)"
+field() { [[ -n ${embedded:-} && -f $embedded ]] && sed -n "s/^$1=//p" "$embedded" | head -1 || true; }
+
+emb_name="$(field Name)"; emb_icon="$(field Icon)"; emb_cats="$(field Categories)"
+emb_comment="$(field Comment)"; emb_mime="$(field MimeType)"
+emb_wmclass="$(field StartupWMClass)"; emb_exec="$(field Exec)"
+
+if [[ -z $NAME ]]; then
+  NAME="${emb_name:-}"
+  if [[ -z $NAME ]]; then
+    NAME="$(basename "$SRC")"; NAME="${NAME%.AppImage}"; NAME="${NAME%.appimage}"
+    NAME="$(printf '%s\n' "$NAME" | sed -E 's/[-_.](x86_64|amd64|i386|arm64|aarch64|x64)$//I; s/[-_.]v?[0-9]+([.][0-9]+)*([-_.][A-Za-z0-9]+)?$//')"
+  fi
+fi
+SLUG="$(slugify "$NAME")"
+[[ -n $SLUG ]] || die "could not derive a name; pass --name"
+
+TARGET="$APPS_DIR/$SLUG.AppImage"
+if [[ -e $TARGET && $SRC != "$TARGET" ]]; then
+  confirm "$NAME is already installed at $TARGET. Replace it?" || { echo "Aborted."; exit 1; }
+fi
+
+# The app's internal name — the key that makes a later --purge possible. Electron
+# derives its data dirs from this, and it rarely matches our slug.
+( cd "$TMP" && "$SRC" --appimage-extract 'resources/app-update.yml' >/dev/null 2>&1 ) || true
+APPNAME="${emb_wmclass:-}"
+if [[ -z $APPNAME && -f "$TMP/squashfs-root/resources/app-update.yml" ]]; then
+  APPNAME="$(sed -n 's/^repo:[[:space:]]*//p' "$TMP/squashfs-root/resources/app-update.yml" | head -1)"
+fi
+[[ -n $APPNAME ]] || APPNAME="$SLUG"
+
+# Electron detection: these markers ship inside every Electron bundle.
+IS_ELECTRON=0
+if [[ $ELECTRON_MODE == on ]]; then
+  IS_ELECTRON=1
+elif [[ $ELECTRON_MODE == auto ]]; then
+  for marker in 'LICENSE.electron.txt' 'LICENSES.chromium.html' 'chrome-sandbox'; do
+    ( cd "$TMP" && "$SRC" --appimage-extract "$marker" >/dev/null 2>&1 ) || true
+    if [[ -e "$TMP/squashfs-root/$marker" ]]; then IS_ELECTRON=1; break; fi
+  done
+fi
+
+icon_installed=""
+if [[ -n $emb_icon ]]; then
+  for pat in \
+    "usr/share/icons/hicolor/512x512/apps/$emb_icon.png" \
+    "usr/share/icons/hicolor/256x256/apps/$emb_icon.png" \
+    "usr/share/icons/hicolor/128x128/apps/$emb_icon.png" \
+    "usr/share/icons/hicolor/scalable/apps/$emb_icon.svg" \
+    "$emb_icon.png" "$emb_icon.svg"
+  do
+    ( cd "$TMP" && "$SRC" --appimage-extract "$pat" >/dev/null 2>&1 ) || true
+    if [[ -f "$TMP/squashfs-root/$pat" ]]; then
+      icon_installed="$(install_icon "$TMP/squashfs-root/$pat" "$SLUG")"; break
+    fi
+  done
+fi
+if [[ -z $icon_installed ]]; then
+  ( cd "$TMP" && "$SRC" --appimage-extract '.DirIcon' >/dev/null 2>&1 ) || true
+  if [[ -f "$TMP/squashfs-root/.DirIcon" ]]; then
+    di="$TMP/squashfs-root/.DirIcon"
+    if file -b --mime-type "$di" | grep -q svg; then cp -f "$di" "$di.svg"; di="$di.svg"; fi
+    icon_installed="$(install_icon "$di" "$SLUG")"
+  fi
+fi
+ICON_VALUE="$SLUG"
+[[ -n $icon_installed ]] || { ICON_VALUE="application-x-executable"; warn "no icon found inside the AppImage; using a generic one"; }
+
+if [[ $SRC != "$TARGET" ]]; then
+  if (( KEEP )); then cp -f "$SRC" "$TARGET"; else mv -f "$SRC" "$TARGET"; fi
+fi
+chmod +x "$TARGET"
+
+field_code="%U"
+[[ $emb_exec =~ (%[UuFf]) ]] && field_code="${BASH_REMATCH[1]}"
+
+# Some Electron AppImages ship --no-sandbox in their own Exec= because their
+# bundled chrome-sandbox isn't SUID. Respect that rather than breaking the app.
+if [[ $emb_exec == *--no-sandbox* ]]; then
+  NO_SANDBOX=1
+  note "the AppImage's own launcher requests --no-sandbox; keeping it"
+fi
+
+EXEC="$TARGET"
+(( IS_ELECTRON )) && EXEC="$EXEC $ELECTRON_FLAGS"
+(( NO_SANDBOX ))  && EXEC="$EXEC --no-sandbox"
+[[ -n $EXTRA_ARGS ]] && EXEC="$EXEC $EXTRA_ARGS"
+EXEC="$EXEC $field_code"
+
+[[ -n $CATEGORIES ]] || CATEGORIES="${emb_cats:-Utility;}"
+WMCLASS="${emb_wmclass:-$SLUG}"
+
+{
+  echo "[Desktop Entry]"
+  echo "Type=Application"
+  echo "Name=$NAME"
+  [[ -n $emb_comment ]] && echo "Comment=$emb_comment"
+  echo "Exec=$EXEC"
+  echo "Icon=$ICON_VALUE"
+  echo "Terminal=false"
+  echo "Categories=$CATEGORIES"
+  [[ -n $emb_mime ]] && echo "MimeType=$emb_mime"
+  echo "StartupWMClass=$WMCLASS"
+  echo "StartupNotify=true"
+  echo "X-AppImage-Installer=appimage-install"
+  echo "X-AppImage-Path=$TARGET"
+  echo "X-AppImage-AppName=$APPNAME"
+} > "$DESKTOP_DIR/$SLUG.desktop"
+
+ln -sf "$TARGET" "$BIN_DIR/$SLUG"
+refresh_caches
+
+info "Installed ${BOLD}$NAME${OFF}"
+note "app       $TARGET"
+note "launcher  $DESKTOP_DIR/$SLUG.desktop"
+note "command   $SLUG"
+note "icon      ${icon_installed:-generic}"
+note "app name  $APPNAME  ${DIM}(used by --remove --purge)${OFF}"
+if (( IS_ELECTRON )); then note "electron  yes — Wayland/Ozone flags added"
+else note "electron  no"; fi
+echo
+echo "Launch it with ${BOLD}Super+Space${OFF} → \"$NAME\", or run ${BOLD}$SLUG${OFF} in a terminal."
+echo "For Hyprland window rules, this app's class is ${BOLD}$WMCLASS${OFF}"

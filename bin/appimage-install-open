@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# appimage-install-open — MIME handler entry point for application/vnd.appimage.
+# A desktop-launched process has no tty, so hand the interactive installer to
+# Omarchy's floating terminal instead of running it headless.
+set -euo pipefail
+
+f="${1:-}"
+notify() { omarchy-notification-send "AppImage Installer" "$1" 2>/dev/null || echo "$1" >&2; }
+
+[[ -n $f ]] || { notify "No file given."; exit 1; }
+# Some launchers hand over a file:// URI even for %f.
+if [[ $f == file://* ]]; then
+  f="$(printf '%b' "${f#file://}" | sed 's/%\([0-9A-Fa-f]\{2\}\)/\\x\1/g')"
+  f="$(printf '%b' "$f")"
+fi
+[[ -f $f ]] || { notify "Not a file: $f"; exit 1; }
+
+exec omarchy-launch-floating-terminal-with-presentation "appimage-install $(printf '%q' "$f")"

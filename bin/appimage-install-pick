@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# appimage-install-pick — Omarchy menu action: choose a downloaded AppImage to install.
+set -euo pipefail
+
+ICON=$'\U000f03d7'
+SEARCH_DIRS=("${XDG_DOWNLOAD_DIR:-$HOME/Downloads}" "$HOME/Desktop" "$HOME")
+
+rows=""
+while IFS= read -r f; do
+  [[ -n $f ]] || continue
+  rows+="$ICON"$'\t'"$(basename "$f")"$'\t'"$f"$'\n'
+done < <(find "${SEARCH_DIRS[@]}" -maxdepth 1 -iname '*.appimage' -type f 2>/dev/null | sort -u)
+
+if [[ -z $rows ]]; then
+  omarchy-notification-send "AppImage Installer" "No .AppImage found in Downloads, Desktop or home."
+  exit 0
+fi
+
+selection=$(omarchy-menu-select "Install AppImage" <<<"${rows%$'\n'}") || exit 0
+[[ -n $selection ]] || exit 0
+path=$(cut -f2 <<<"$selection")
+[[ -n $path && -f $path ]] || exit 1
+
+exec omarchy-launch-floating-terminal-with-presentation "appimage-install $(printf '%q' "$path")"

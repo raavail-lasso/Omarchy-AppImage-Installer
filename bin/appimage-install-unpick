@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# appimage-install-unpick — Omarchy menu action: choose an installed AppImage to remove.
+set -euo pipefail
+
+ICON=$'\U000f03d7'
+DESKTOP_DIR="$HOME/.local/share/applications"
+
+rows=""
+for d in "$DESKTOP_DIR"/*.desktop; do
+  [[ -f $d ]] || continue
+  grep -q '^X-AppImage-Installer=appimage-install$' "$d" || continue
+  name=$(sed -n 's/^Name=//p' "$d" | head -1)
+  slug=$(basename "$d" .desktop)
+  rows+="$ICON"$'\t'"${name:-$slug}"$'\t'"$slug"$'\n'
+done
+
+if [[ -z $rows ]]; then
+  omarchy-notification-send "AppImage Installer" "No AppImages installed."
+  exit 0
+fi
+
+selection=$(omarchy-menu-select "Remove AppImage" <<<"${rows%$'\n'}") || exit 0
+[[ -n $selection ]] || exit 0
+slug=$(cut -f2 <<<"$selection")
+[[ -n $slug ]] || exit 1
+
+exec omarchy-launch-floating-terminal-with-presentation "appimage-install --remove $(printf '%q' "$slug")"
