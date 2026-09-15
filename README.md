@@ -102,10 +102,13 @@ app's *internal* name, which rarely matches its display name and is what makes
 ## Uninstall
 
 ```bash
-appimage-install --list                     # remove the apps first
-rm ~/.local/bin/appimage-install{,-open,-pick,-unpick}
-rm ~/.local/share/applications/appimage-install-handler.desktop
+./install.sh --uninstall
 ```
 
-Then delete the two `appimage` rows from
-`~/.config/omarchy/extensions/omarchy-menu.jsonc`.
+Removes the command symlinks, the MIME handler and its `mimeapps.list` lines,
+and both menu rows. It only unlinks symlinks that point into this repo, so the
+per-app `~/.local/bin/<slug>` links stay.
+
+**AppImages you installed are left alone** — their launchers point straight at
+`~/Applications`, so they keep working. Remove those *before* deleting the
+repo, since `appimage-install --remove` is what knows how to clean them up.

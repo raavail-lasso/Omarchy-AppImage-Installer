@@ -317,7 +317,8 @@ if [[ $ACTION == remove ]]; then
     bases=("$slug.desktop"); for o in "${orphans[@]}"; do bases+=("$(basename "$o")"); done
     for b in "${bases[@]}"; do
       esc="$(sed 's/[.[\*^$()+?{}|]/\\&/g' <<<"$b")"
-      sed -i "\|=${esc};\?\$|d; s|${esc};||g" "$MIMEAPPS"
+      # Three shapes: sole value, mid-list, and last-in-list.
+      sed -i "\|=${esc};\?\$|d; s|${esc};||g; s|;${esc}\$||" "$MIMEAPPS"
     done
   fi
   info "Removed $dispname"
