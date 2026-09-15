@@ -37,16 +37,31 @@ since metadata is read with `--appimage-extract`, which does not use FUSE.
 ## Install
 
 ```bash
-git clone git@github.com:raavail-lasso/Omarchy-AppImage-Installer.git ~/Projects/Omarchy-AppImage-Installer
-cd ~/Projects/Omarchy-AppImage-Installer
-./install.sh
+git clone https://github.com/raavail-lasso/Omarchy-AppImage-Installer.git ~/Projects/Omarchy-AppImage-Installer
+~/Projects/Omarchy-AppImage-Installer/install.sh
 ```
 
-It links `bin/` into `~/.local/bin`, registers the `.AppImage` MIME handler,
-and adds two rows to `~/.config/omarchy/extensions/omarchy-menu.jsonc`.
+The repo is public, so the HTTPS clone needs no SSH key or login on a fresh
+machine. `install.sh` resolves its own location, so it runs from any directory
+— no `cd` required.
 
-Re-running is safe. After a `git pull` the commands update themselves — they
-are symlinks — and the menu rows are replaced rather than appended.
+That is the whole setup. Nothing else has to be carried across from your other
+machines: this repo is self-contained, with no config or manifests of its own.
+
+It does three things:
+
+1. Symlinks `bin/` into `~/.local/bin`, putting `appimage-install` on `$PATH`.
+2. Symlinks the handler into `~/.local/share/applications` and makes it the
+   default for `application/vnd.appimage`, so double-clicking an `.AppImage`
+   in a file manager opens the installer.
+3. Adds the two `appimage` rows to
+   `~/.config/omarchy/extensions/omarchy-menu.jsonc`.
+
+Nothing package-owned is modified, so `omarchy update` will not revert any of it.
+
+Re-running is safe and is how you update: after a `git pull` the commands
+update themselves, since they are symlinks into the repo, and the menu rows are
+replaced rather than appended.
 
 ## Usage
 
@@ -101,14 +116,32 @@ app's *internal* name, which rarely matches its display name and is what makes
 
 ## Uninstall
 
+There are two different things you might mean, and they are separate commands:
+
+| Goal | Command |
+|---|---|
+| Remove one app you installed | `appimage-install --remove <name>` |
+| Remove this tooling itself | `./install.sh --uninstall` |
+
+**Order matters.** Remove the apps first, while `appimage-install` still
+exists:
+
 ```bash
-./install.sh --uninstall
+appimage-install --list                # what is installed
+appimage-install --remove <name>       # repeat per app; offers to purge its data
+~/Projects/Omarchy-AppImage-Installer/install.sh --uninstall
+rm -rf ~/Projects/Omarchy-AppImage-Installer     # optional
 ```
 
-Removes the command symlinks, the MIME handler and its `mimeapps.list` lines,
-and both menu rows. It only unlinks symlinks that point into this repo, so the
-per-app `~/.local/bin/<slug>` links stay.
+`install.sh --uninstall` removes the command symlinks, the MIME handler and its
+`mimeapps.list` lines, and both menu rows. It only unlinks symlinks that point
+back into this repo, so the per-app `~/.local/bin/<slug>` links survive.
 
 **AppImages you installed are left alone** — their launchers point straight at
-`~/Applications`, so they keep working. Remove those *before* deleting the
-repo, since `appimage-install --remove` is what knows how to clean them up.
+`~/Applications`, so they keep working with this repo gone. It lists any that
+are still installed and says so. But `appimage-install --remove` is the only
+thing that knows how to clean them up properly, so deleting the repo first
+leaves you removing launchers, icons and `mimeapps.list` lines by hand.
+
+Note that `appimage-install --uninstall` is *not* a flag — it exits with
+`unknown option`. The uninstaller is `install.sh`.
