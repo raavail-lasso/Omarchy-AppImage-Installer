@@ -119,10 +119,18 @@ while (( $# )); do
   esac
 done
 
+# `read -p` prints the prompt on stderr, so the read itself must not redirect
+# stderr: the old `2>/dev/null` (meant to hide the missing-/dev/tty error) also
+# swallowed the prompt, leaving the script waiting on an invisible question.
+# Probe /dev/tty first; with no terminal to ask, callers abort cleanly.
 confirm() {
   (( ASSUME_YES )) && return 0
-  local reply
-  read -r -p "$1 [y/N] " reply </dev/tty 2>/dev/null || return 1
+  local reply=""
+  if : 2>/dev/null </dev/tty; then
+    read -r -p "$1 [y/N] " reply </dev/tty || true
+  else
+    return 1
+  fi
   [[ $reply == [yY]* ]]
 }
 
@@ -133,8 +141,12 @@ confirm_purge() {
     yes) return 0 ;;
     no)  return 1 ;;
   esac
-  local reply
-  read -r -p "$1 [y/N] " reply </dev/tty 2>/dev/null || return 1
+  local reply=""
+  if : 2>/dev/null </dev/tty; then
+    read -r -p "$1 [y/N] " reply </dev/tty || true
+  else
+    return 1
+  fi
   [[ $reply == [yY]* ]]
 }
 
